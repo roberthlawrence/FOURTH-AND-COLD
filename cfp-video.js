@@ -24,7 +24,11 @@
       src: "cfp-video.mp4?v=1",
       poster: "cfp-poster.jpg?v=1",
       title: "CFP ROUND ONE",
-      cta: "CLAIM YOUR SQUARES"
+      cta: "CLAIM YOUR SQUARES",
+      // Phones refuse to start sound without a tap. true  = start playing silently
+      // right away; the first tap ANYWHERE turns the sound on and restarts the video.
+      // false = wait on a big play button, so the video only ever plays with sound.
+      mutedAutoplay: true
     }
   };
   var PARAM = "play";
@@ -63,7 +67,8 @@
       ".fcvStage{flex:1 1 auto;min-height:0;display:flex;align-items:center;justify-content:center;padding:0 0 4px}" +
       ".fcvFrame{position:relative;background:#000;box-shadow:0 12px 40px rgba(0,0,0,.55)}" +
       ".fcvFrame video{display:block;width:100%;height:100%;background:#000;object-fit:contain}" +
-      ".fcvSound{position:absolute;top:10px;left:50%;transform:translateX(-50%);z-index:2;" +
+      ".fcvSound{position:absolute;top:0;left:0;width:100%;height:100%;z-index:2;background:transparent;padding:0}" +
+      ".fcvSound span{position:absolute;top:10px;left:50%;transform:translateX(-50%);" +
         "background:#FFC53D;color:#201A16;border-radius:999px;padding:11px 18px;white-space:nowrap;" +
         "font-family:var(--disp,'Big Shoulders Display',Impact,sans-serif);font-weight:800;font-size:19px;" +
         "letter-spacing:.05em;line-height:1;box-shadow:0 4px 18px rgba(0,0,0,.5);" +
@@ -82,7 +87,8 @@
         "letter-spacing:.05em;line-height:1}" +
       ".fcvCta:hover{background:#8F4100}" +
       ".fcvCta:active{transform:scale(.98)}" +
-      ".fcvHint{margin:12px 0 0;font-size:13px;color:#b9ada1;display:none}" +
+      ".fcvHint{margin:10px 0 0;font-size:13px;color:#b9ada1;display:none}" +
+      ".fcvTapNote{margin:12px 0 0;font-size:15px;font-weight:600;color:#FFC53D}" +
       "@media (orientation:portrait) and (max-width:700px){.fcvHint{display:block}}" +
       /* phone turned sideways: video takes the whole screen */
       "@media (orientation:landscape) and (max-height:500px){" +
@@ -113,12 +119,13 @@
       '<div class="fcvStage">' +
         '<div class="fcvFrame">' +
           '<video playsinline webkit-playsinline preload="auto"></video>' +
-          '<button type="button" class="fcvSound fcvHide">🔊 TAP FOR SOUND</button>' +
+          '<button type="button" class="fcvSound fcvHide"><span>🔊 TAP FOR SOUND</span></button>' +
           '<button type="button" class="fcvPlay fcvHide" aria-label="Play video"><span></span></button>' +
         '</div>' +
       '</div>' +
       '<div class="fcvBottom">' +
         '<button type="button" class="fcvCta"></button>' +
+        '<p class="fcvTapNote fcvHide">Sound is off — tap anywhere to turn it on</p>' +
         '<p class="fcvHint">Turn your phone sideways for the big screen</p>' +
       '</div>';
 
@@ -129,6 +136,7 @@
     var playBtn = wrap.querySelector(".fcvPlay");
     var skipBtn = wrap.querySelector(".fcvSkip");
     var ctaBtn = wrap.querySelector(".fcvCta");
+    var tapNote = wrap.querySelector(".fcvTapNote");
     wrap.querySelector(".fcvBrand b").textContent = v.title;
     ctaBtn.textContent = v.cta + " →";
 
@@ -164,40 +172,57 @@
       return (p && p.then) ? p : Promise.resolve();
     }
 
+    var waitingForSound = false;
+
     function start() {
       video.muted = false;
       tryPlay().catch(function () {
+        if (!v.mutedAutoplay) return Promise.reject();
         video.muted = true;
         video.setAttribute("muted", "");
-        return tryPlay().then(function () { show(soundBtn); });
+        waitingForSound = true;
+        return tryPlay().then(function () {
+          show(soundBtn);
+          show(tapNote);
+        }, function (e) { waitingForSound = false; throw e; });
       }).catch(function () {
-        // Autoplay fully blocked (e.g. iPhone Low Power Mode): one tap starts it with sound.
+        // Sound-only mode, or autoplay fully blocked (e.g. iPhone Low Power Mode):
+        // one tap on the play button starts it with sound.
         show(playBtn);
       });
     }
 
-    video.addEventListener("playing", function () {
-      hide(playBtn);
-      video.controls = true; // native pause / scrub / fullscreen once it's rolling
-    });
-    video.addEventListener("volumechange", function () {
-      if (!video.muted && video.volume > 0) hide(soundBtn);
-    });
-
-    soundBtn.addEventListener("click", function () {
+    function soundOn() {
+      if (!waitingForSound) return;
+      waitingForSound = false;
       video.muted = false;
       video.removeAttribute("muted");
       video.volume = 1;
       if (video.currentTime < 20) { try { video.currentTime = 0; } catch (_) {} }
       hide(soundBtn);
+      hide(tapNote);
+      video.controls = true;
       tryPlay().catch(function () {});
+    }
+
+    video.addEventListener("playing", function () {
+      hide(playBtn);
+      // native pause / scrub / fullscreen once it's rolling with sound
+      if (!waitingForSound) video.controls = true;
+    });
+
+    // While it is playing silently, the first tap anywhere on the overlay
+    // (other than Skip / Claim your squares) turns the sound on.
+    wrap.addEventListener("click", function (e) {
+      if (!waitingForSound) return;
+      if (e.target.closest && e.target.closest(".fcvSkip,.fcvCta")) return;
+      soundOn();
     });
 
     playBtn.addEventListener("click", function () {
       video.muted = false;
       video.removeAttribute("muted");
       hide(playBtn);
-      hide(soundBtn);
       tryPlay().catch(function () { show(playBtn); });
     });
 

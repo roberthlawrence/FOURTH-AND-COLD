@@ -55,25 +55,68 @@ function seasonYear() {
   return now.getMonth() === 0 ? now.getFullYear() - 1 : now.getFullYear();
 }
 async function fetchTexasSchedule() {
-  // Try most-specific first: explicit season + regular-season type, then
-  // looser variants. Track errors so the UI can tell "blocked" from "empty".
+  // Regular season AND postseason. ESPN only lists bowls / CFP games under
+  // seasontype=3, so asking for the regular season alone hides them. Pull
+  // both, merge, sort by kickoff. Track errors so the UI can tell "blocked"
+  // from "empty".
   const yr = seasonYear();
-  const urls = [
-    `${ESPN}/teams/${TEXAS_TEAM_ID}/schedule?season=${yr}&seasontype=2`,
-    `${ESPN}/teams/${TEXAS_TEAM_ID}/schedule?season=${yr}`,
-    `${ESPN}/teams/${TEXAS_TEAM_ID}/schedule?season=${yr + 1}&seasontype=2`,
-    `${ESPN}/teams/${TEXAS_TEAM_ID}/schedule`
-  ];
+  const base = `${ESPN}/teams/${TEXAS_TEAM_ID}/schedule`;
   let lastError = null;
-  for (const url of urls) {
+  const pull = async (url) => {
     try {
       const res = await fetch(url);
-      if (!res.ok) { lastError = "HTTP " + res.status; continue; }
+      if (!res.ok) { lastError = "HTTP " + res.status; return []; }
       const data = await res.json();
-      if ((data.events || []).length) return data;
-    } catch (err) { lastError = err.message || String(err); }
+      return data.events || [];
+    } catch (err) { lastError = err.message || String(err); return []; }
+  };
+  const merge = (...lists) => {
+    const byId = new Map();
+    lists.flat().forEach(e => { if (e && e.id != null && !byId.has(String(e.id))) byId.set(String(e.id), e); });
+    return [...byId.values()].sort((x, y) => (Date.parse(x.date) || 0) - (Date.parse(y.date) || 0));
+  };
+  const [reg, post] = await Promise.all([
+    pull(`${base}?season=${yr}&seasontype=2`),
+    pull(`${base}?season=${yr}&seasontype=3`)
+  ]);
+  let events = merge(reg, post);
+  if (events.length) return { events };
+  // Looser fallbacks if ESPN has nothing under the explicit season yet
+  for (const url of [`${base}?season=${yr}`, `${base}?season=${yr + 1}&seasontype=2`, base]) {
+    events = merge(await pull(url));
+    if (events.length) return { events };
   }
   return { events: [], error: lastError };
+}
+/* Texas games offered in Season setup. Every game goes in the dropdowns;
+   `tailgate` marks the ones worth pre-filling: home games plus anything in
+   the postseason (bowl / CFP, wherever it's played). */
+const isTexasSide = (x) => !!x && (x.id === TEXAS_TEAM_ID || x.team?.id === TEXAS_TEAM_ID);
+function texasGameOptions(events) {
+  return (events || []).map(e => {
+    const c = e.competitions?.[0];
+    if (!c || !Array.isArray(c.competitors)) return null;
+    const atHome = isTexasSide(c.competitors.find(x => x.homeAway === "home"));
+    const opp = c.competitors.find(x => !isTexasSide(x));
+    const post = String(e.seasonType?.id ?? e.seasonType?.type ?? "") === "3";
+    const name = opp?.team?.shortDisplayName || opp?.team?.abbreviation || "TBD";
+    const date = gameDayOf(e.date);
+    const where = atHome ? "" : (c.neutralSite || post) ? "vs " : "at ";
+    return {
+      opponent: name, date, espnEventId: e.id,
+      tailgate: atHome || post,
+      label: `${where}${name} (${date})${post ? " \u00b7 postseason" : ""}`
+    };
+  }).filter(Boolean);
+}
+/* Pre-fill picks: the next `count` upcoming games. If fewer than that are
+   left this season, back-fill with the most recent ones already played. */
+function pickActiveGames(options, count, today) {
+  const pool = options.filter(o => o.tailgate);
+  const firstUpcoming = pool.findIndex(o => o.date >= today);
+  if (firstUpcoming === -1) return pool.slice(-count); // nothing left: latest N
+  const start = Math.min(firstUpcoming, Math.max(0, pool.length - count));
+  return pool.slice(start, start + count);
 }
 /* World Cup has no "team schedule" — sweep the tournament scoreboard across a
    date window (recent results + upcoming matches) */
@@ -1826,7 +1869,7 @@ $("cfgSport").onchange = () => {
   toast("Sport changed — re-tap 'Fetch schedule from ESPN' so games and their ESPN IDs match this sport, then Save season.");
 };
 
-let espnHomeGames = []; // fetched ESPN home schedule, powers the per-row dropdowns
+let espnHomeGames = []; // fetched ESPN schedule (all games for CFB), powers the per-row dropdowns
 
 function initGameCountSelect() {
   const sel = $("cfgGameCount");
@@ -1879,7 +1922,7 @@ function renderCfgGames(list) {
       const pick = el("select");
       pick.appendChild(el("option", null, "— pick from ESPN schedule —"));
       espnHomeGames.forEach((h, hi) => {
-        const o = el("option", null, `${h.opponent} (${h.date})`);
+        const o = el("option", null, h.label || `${h.opponent} (${h.date})`);
         o.value = hi;
         if (g.espnEventId && g.espnEventId === h.espnEventId) o.selected = true;
         pick.appendChild(o);
@@ -1936,19 +1979,15 @@ $("fetchScheduleBtn").onclick = async () => {
         : `ESPN returned an empty ${seasonYear()} Texas schedule — enter opponents and dates manually for now.`);
       return;
     }
-    espnHomeGames = (data.events || []).filter(e => {
-      const c = e.competitions?.[0];
-      const home = c?.competitors?.find(x => x.homeAway === "home");
-      return home && (home.id === TEXAS_TEAM_ID || home.team?.id === TEXAS_TEAM_ID);
-    }).map(e => {
-      const c = e.competitions[0];
-      const away = c.competitors.find(x => x.homeAway === "away");
-      return { opponent: away?.team?.shortDisplayName || away?.team?.abbreviation || "TBD", date: gameDayOf(e.date), espnEventId: e.id };
-    });
-    if (!espnHomeGames.length) { toast("No home games found in ESPN schedule yet."); return; }
-    // Pre-fill with the LAST N home games; use the dropdowns to swap any of them
-    renderCfgGames(espnHomeGames.slice(-count));
-    toast(`Loaded ${espnHomeGames.length} home games — pre-filled the last ${Math.min(count, espnHomeGames.length)}. Use the dropdowns to swap games, then Save season.`);
+    espnHomeGames = texasGameOptions(data.events);
+    if (!espnHomeGames.length) { toast("No games found in ESPN schedule yet."); return; }
+    // Pre-fill with the next N upcoming home/postseason games; the dropdowns
+    // list every Texas game so any of them can be swapped in
+    const today = gameDayOf(new Date().toISOString());
+    const picks = pickActiveGames(espnHomeGames, count, today);
+    renderCfgGames(picks.length ? picks : currentCfgRows());
+    const ahead = picks.filter(g => g.date >= today).length;
+    toast(`Loaded ${espnHomeGames.length} Texas games, postseason included. Pre-filled ${picks.length} (${ahead} upcoming). Use the dropdowns to swap games, then Save season.`);
   } catch (err) { toast("Schedule fetch failed: " + err.message); }
 };
 
