@@ -118,6 +118,36 @@ function pickActiveGames(options, count, today) {
   const start = Math.min(firstUpcoming, Math.max(0, pool.length - count));
   return pool.slice(start, start + count);
 }
+/* A game dated after today cannot have a result yet. */
+function isFutureGameDate(dateStr) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(dateStr || "") && dateStr > gameDayOf(new Date().toISOString());
+}
+/* Results left on a game slot by whatever game used to sit in it (e.g. "game1"
+   re-used for a new opponent) are hidden for everyone the moment the page
+   loads, and wiped from the database by the next power admin who opens it. */
+const staleResultsFound = new Map(); // game id -> what was hidden, awaiting a power admin to wipe it
+function dropStaleResults() {
+  games.forEach(g => {
+    if (!isFutureGameDate(g.date)) return;
+    const hadFinal = !!g.finalScore, hadWinners = Object.keys(g.winners || {}).length > 0;
+    if (!hadFinal && !hadWinners) return;
+    staleResultsFound.set(g.id, {
+      was: hadFinal ? `${g.finalScore.t}-${g.finalScore.o} final` : "winners",
+      label: `${g.opponent || g.id} (${g.date})`
+    });
+    g.finalScore = null;
+    g.winners = {};
+  });
+  if (!isPowerAdmin()) return;
+  staleResultsFound.forEach((info, id) => {
+    staleResultsFound.delete(id);
+    const g = games.find(x => x.id === id);
+    if (!g || !isFutureGameDate(g.date)) return; // slot changed again since: leave it alone
+    updateDoc(doc(db, "games", id), { finalScore: null, winners: {} })
+      .then(() => audit("game.stale-clear", `${info.label}: removed leftover ${info.was} from a previous game in this slot`))
+      .catch(() => {});
+  });
+}
 /* World Cup has no "team schedule" — sweep the tournament scoreboard across a
    date window (recent results + upcoming matches) */
 async function fetchWorldCupMatches() {
@@ -266,6 +296,7 @@ function startListeners() {
     games = [];
     qs.forEach(d => games.push({ id: d.id, ...d.data() }));
     games.sort((a, b) => (a.order || 0) - (b.order || 0));
+    dropStaleResults();
     if (!activeGameId && games.length) activeGameId = defaultGame().id;
     renderTabs(); renderBoard(); renderWinners(); renderAdminGame(); renderPot(); renderWinnerBanner();
     if (isAdmin()) renderPayoutsList();
@@ -373,6 +404,7 @@ function onConfig() {
   renderBoard(); renderMyPanel(); renderPot(); renderVenmo(); renderJukebox();
   scheduleCatchUp();
   healGameDates();
+  dropStaleResults();
 }
 
 /* Self-repair (power admin, once per visit): game dates saved from ESPN before
@@ -1549,7 +1581,10 @@ function animateDraw(tex, opp) {
 $("saveEspnIdBtn").onclick = async () => {
   const g = currentGame(); if (!g) return;
   try {
-    await updateDoc(doc(db, "games", g.id), { espnEventId: $("espnIdInput").value.trim() });
+    const newId = $("espnIdInput").value.trim();
+    const upd = { espnEventId: newId };
+    if (String(g.espnEventId || "") !== newId) upd.finalScore = null; // old game's final doesn't belong to the new ID
+    await updateDoc(doc(db, "games", g.id), upd);
     audit("game.espnId", `${g.opponent || g.id} → ${$("espnIdInput").value.trim()}`);
     toast("ESPN ID saved.");
   } catch (err) { toast(friendlyErr(err)); }
@@ -1886,7 +1921,7 @@ function initGameCountSelect() {
 function currentCfgRows() {
   return [...$("cfgGames").querySelectorAll(".cfgGameRow")].map(row => {
     const [opp, date] = row.querySelectorAll("input");
-    return { opponent: opp.value, date: date.value, espnEventId: row.dataset.espnId || "" };
+    return { opponent: opp.value, date: date.value, espnEventId: row.dataset.espnId || "", espnCleared: !!row.dataset.espnCleared };
   });
 }
 
@@ -1914,6 +1949,7 @@ function renderCfgGames(list) {
     const g = list[i] || {};
     const row = el("div", "cfgGameRow");
     if (g.espnEventId) row.dataset.espnId = g.espnEventId;
+    if (g.espnCleared) row.dataset.espnCleared = "1";
     const opp = el("input"); opp.type = "text"; opp.placeholder = "Opponent " + (i + 1); opp.value = g.opponent || "";
     const date = el("input"); date.type = "text"; date.placeholder = "YYYY-MM-DD"; date.value = g.date || "";
     // If the ESPN schedule has been fetched, offer a dropdown so games can be
@@ -1933,11 +1969,17 @@ function renderCfgGames(list) {
         opp.value = h.opponent;
         date.value = h.date;
         row.dataset.espnId = h.espnEventId;
+        delete row.dataset.espnCleared;
       };
       const pickWrap = el("div", "cfgPickRow");
       pickWrap.appendChild(pick);
       box.appendChild(pickWrap);
     }
+    const typedOpp = opp.value;
+    opp.addEventListener("input", () => {
+      if (opp.value.trim() === typedOpp.trim()) { delete row.dataset.espnCleared; if (g.espnEventId) row.dataset.espnId = g.espnEventId; }
+      else { delete row.dataset.espnId; row.dataset.espnCleared = "1"; }
+    });
     row.appendChild(opp); row.appendChild(date);
     box.appendChild(row);
   }
@@ -2023,16 +2065,25 @@ $("saveSeasonBtn").onclick = async () => {
       if (!opp.value.trim()) return;
       const gid = "game" + (i + 1);
       const existing = games.find(g => g.id === gid) || {};
-      batch.set(doc(db, "games", gid), {
+      // Hand-typed a different opponent? The old ESPN ID belongs to the old
+      // game: drop it so Auto-find / live scoring match the new one by date.
+      const espnEventId = row.dataset.espnCleared ? "" : (row.dataset.espnId || existing.espnEventId || "");
+      const upcoming = isFutureGameDate(date.value.trim());
+      const swapped = !!existing.espnEventId && String(existing.espnEventId) !== String(espnEventId);
+      const gameData = {
         order: i + 1,
         opponent: opp.value.trim(),
         date: date.value.trim(),
-        espnEventId: row.dataset.espnId || existing.espnEventId || "",
+        espnEventId,
         texasDigits: existing.texasDigits || null,
         oppDigits: existing.oppDigits || null,
         numbersLocked: existing.numbersLocked || false,
-        winners: existing.winners || {}
-      }, { merge: true });
+        winners: upcoming ? {} : (existing.winners || {})
+      };
+      // A different game in this slot (or one that hasn't kicked off) can't
+      // keep the old game's final score
+      if (upcoming || swapped) gameData.finalScore = null;
+      batch.set(doc(db, "games", gid), gameData, { merge: true });
     });
     // Shrinking the season? Remove game docs beyond the new count.
     games.filter(g => (g.order || 0) > gameCount).forEach(g => batch.delete(doc(db, "games", g.id)));
